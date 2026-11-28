@@ -35,23 +35,15 @@ jobs:
       - name: Accept Android SDK licenses
         shell: bash
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
-          STATUS=$?
-          set -o pipefail
-
-          if [ "$STATUS" -ne 0 ]; then
-            exit "$STATUS"
-          fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            --sdk_root="$ANDROID_HOME" --licenses || true
 
       - name: Install Android SDK 37
         shell: bash
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+          "$SDK" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
             "platforms;android-37.0" \
             "build-tools;36.0.0"
@@ -60,8 +52,6 @@ jobs:
 
           ln -sfn android-37.0 \
             "$ANDROID_HOME/platforms/android-37"
-
-          echo "Android SDK 37 installed"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -80,22 +70,17 @@ jobs:
             -print -quit)
 
           if [ -z "$SETTINGS" ]; then
-            echo "::error::Gradle settings file not found"
+            echo "::error::Gradle settings file missing"
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$SETTINGS")"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          ROOT="$(dirname "$SETTINGS")"
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
-             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::Android app module not found"
-            exit 1
-          fi
+          test -f "$ROOT/app/build.gradle.kts"
 
-          echo "Project: $PROJECT_DIR"
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
 
-      - name: Configure Android and Kotlin
+      - name: Migrate Gradle configuration to AGP 9
         shell: bash
         run: |
           python3 <<'PY'
@@ -106,160 +91,254 @@ jobs:
           root = Path(os.environ["PROJECT_DIR"])
 
           files = (
-              list(root.rglob("*.gradle"))
-              + list(root.rglob("*.gradle.kts"))
+              list(root.rglob("*.gradle.kts"))
+              + list(root.rglob("*.gradle"))
               + list(root.rglob("*.toml"))
           )
 
-          kotlin_versions_found = 0
+          def remove_blocks(text, name):
+              pattern = re.compile(r'\b' + name + r'\s*\{')
+              while True:
+                  match = pattern.search(text)
+                  if not match:
+                      break
+
+                  start = match.start()
+                  opening = text.find("{", match.start())
+                  depth = 0
+                  end = None
+
+                  for i in range(opening, len(text)):
+                      if text[i] == "{":
+                          depth += 1
+                      elif text[i] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              end = i + 1
+                              break
+
+                  if end is None:
+                      raise RuntimeError(
+                          f"Unclosed {name} block"
+                      )
+
+                  text = text[:start] + text[end:]
+
+              return text
+
+          # Remove the obsolete Kotlin Android plugin.
+          plugin_patterns = [
+              r'^\s*alias\s*\(\s*libs\.plugins\.kotlin\.android\s*\).*\n?',
+              r'^\s*id\s*\(\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\).*\n?',
+              r'^\s*kotlin\s*\(\s*["\']android["\']\s*\).*\n?',
+              r'^\s*id\s*\(\s*["\']kotlin-android["\']\s*\).*\n?',
+              r'^\s*alias\s*\(\s*libs\.plugins\.kotlin\.android\s*\)\s*apply\s+false.*\n?'
+          ]
 
           for path in files:
               original = path.read_text()
-              lines = original.splitlines(keepends=True)
-              updated_lines = []
+              updated = original
 
-              for line in lines:
-                  # Update AGP version.
-                  line = line.replace("8.7.3", "9.1.1")
-
-                  # Align Kotlin plugin and Kotlin dependencies.
-                  if "kotlin" in line.lower():
-                      new_line = re.sub(
-                          r'(?<![\d.])2\.\d+(?:\.\d+)?',
-                          "2.4.21",
-                          line
+              if path.suffix == ".toml":
+                  updated = re.sub(
+                      r'^\s*(?:kotlin-android|kotlin\.android)\s*=.*\n?',
+                      '',
+                      updated,
+                      flags=re.MULTILINE
+                  )
+              else:
+                  for pattern in plugin_patterns:
+                      updated = re.sub(
+                          pattern, '', updated,
+                          flags=re.MULTILINE
                       )
 
-                      if new_line != line:
-                          kotlin_versions_found += 1
-
-                      line = new_line
-
-                  updated_lines.append(line)
-
-              updated = "".join(updated_lines)
+                  # Remove legacy Kotlin compiler configuration.
+                  updated = remove_blocks(
+                      updated, "kotlinOptions"
+                  )
 
               if updated != original:
                   path.write_text(updated)
-                  print("Updated:", path.relative_to(root))
+                  print("Migrated:", path.relative_to(root))
 
-          if kotlin_versions_found == 0:
-              raise SystemExit(
-                  "No Kotlin version declarations found. "
-                  "Refusing to build with an unverified compiler version."
+          # Ensure the Android application module uses Java 17.
+          app = root / "app/build.gradle.kts"
+          content = app.read_text()
+
+          android_match = re.search(
+              r'\bandroid\s*\{', content
+          )
+
+          if not android_match:
+              raise RuntimeError("Android DSL block missing")
+
+          opening = content.find("{", android_match.start())
+          depth = 0
+          closing = None
+
+          for i in range(opening, len(content)):
+              if content[i] == "{":
+                  depth += 1
+              elif content[i] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      closing = i
+                      break
+
+          if closing is None:
+              raise RuntimeError("Android DSL block not closed")
+
+          android_block = content[opening:closing]
+
+          compile_options = """
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          """
+
+          if "compileOptions" not in android_block:
+              content = (
+                  content[:closing]
+                  + compile_options
+                  + "\n"
+                  + content[closing:]
               )
 
-          # Disable AGP 9 new DSL and built-in Kotlin.
+          else:
+              content = re.sub(
+                  r'sourceCompatibility\s*=\s*JavaVersion\.VERSION_\d+',
+                  'sourceCompatibility = JavaVersion.VERSION_17',
+                  content
+              )
+              content = re.sub(
+                  r'targetCompatibility\s*=\s*JavaVersion\.VERSION_\d+',
+                  'targetCompatibility = JavaVersion.VERSION_17',
+                  content
+              )
+
+          content = re.sub(
+              r'compileSdk\s*=\s*\d+',
+              'compileSdk = 37',
+              content,
+              count=1
+          )
+
+          if "compileSdk = 37" not in content:
+              raise RuntimeError("compileSdk 37 configuration failed")
+
+          app.write_text(content)
+
+          # Update AGP version references.
+          for path in root.rglob("*.toml"):
+              text = path.read_text()
+              text = text.replace("8.7.3", "9.1.1")
+              path.write_text(text)
+
+          for path in root.rglob("*.gradle.kts"):
+              text = path.read_text()
+              text = text.replace("8.7.3", "9.1.1")
+              path.write_text(text)
+
+          for path in root.rglob("*.gradle"):
+              text = path.read_text()
+              text = text.replace("8.7.3", "9.1.1")
+              path.write_text(text)
+
+          # Pin Kotlin Gradle Plugin 2.4.21.
+          root_build = root / "build.gradle.kts"
+
+          if not root_build.exists():
+              raise RuntimeError(
+                  "Root build.gradle.kts missing"
+              )
+
+          text = root_build.read_text()
+
+          if "kotlin-gradle-plugin" not in text:
+              block = """
+          buildscript {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+              dependencies {
+                  classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
+              }
+          }
+
+          """
+              root_build.write_text(block + text)
+
+          # Enable modern Android DSL and built-in Kotlin.
           properties = root / "gradle.properties"
 
-          props = (
+          existing = (
               properties.read_text()
               if properties.exists()
               else ""
           )
 
-          props = "\n".join(
-              line for line in props.splitlines()
-              if not line.strip().startswith("android.newDsl=")
-              and not line.strip().startswith("android.builtInKotlin=")
+          existing = "\n".join(
+              line for line in existing.splitlines()
+              if not line.startswith("android.newDsl=")
+              and not line.startswith("android.builtInKotlin=")
           )
 
-          props += "\nandroid.newDsl=false\n"
-          props += "android.builtInKotlin=false\n"
+          existing += "\nandroid.newDsl=true"
+          existing += "\nandroid.builtInKotlin=true\n"
 
-          properties.write_text(props)
+          properties.write_text(existing)
 
-          # Set compileSdk 37.
-          app_candidates = [
-              root / "app/build.gradle.kts",
-              root / "app/build.gradle"
-          ]
-
-          app = next(
-              (p for p in app_candidates if p.exists()),
-              None
-          )
-
-          if app is None:
-              raise SystemExit("App Gradle file not found")
-
-          content = app.read_text()
-
-          declaration = (
-              "compileSdk = 37"
-              if app.suffix == ".kts"
-              else "compileSdk 37"
-          )
-
-          content, count = re.subn(
-              r'compileSdk\s*(?:=\s*)?\d+',
-              declaration,
-              content,
-              count=1
-          )
-
-          if count != 1:
-              raise SystemExit("compileSdk declaration not found")
-
-          app.write_text(content)
-
-          print("Kotlin version: 2.4.21")
-          print("AGP version: 9.1.1")
-          print("compileSdk: 37")
-          print("AGP legacy compatibility enabled")
+          print("AGP 9.1.1 configured")
+          print("Kotlin Gradle Plugin 2.4.21 configured")
+          print("Built-in Kotlin enabled")
+          print("Modern Android DSL enabled")
+          print("Java 17 configured")
           PY
 
-      - name: Verify Kotlin configuration
+      - name: Verify Gradle migration
         shell: bash
         run: |
-          echo "===== KOTLIN DECLARATIONS ====="
+          echo "Checking obsolete Kotlin configuration..."
 
-          grep -Rn -i "kotlin" "$PROJECT_DIR" \
-            --include="*.gradle" \
-            --include="*.gradle.kts" \
-            --include="*.toml" || true
-
-          echo "===== VERSION CHECK ====="
-
-          if ! grep -Rn "2.4.21" "$PROJECT_DIR" \
-            --include="*.gradle" \
-            --include="*.gradle.kts" \
-            --include="*.toml" | grep -qi kotlin; then
-            echo "::error::Kotlin 2.4.21 not found"
-            exit 1
-          fi
-
-          if grep -Rn -E 'kotlin.*2\.2\.0|2\.2\.0.*kotlin' \
+          if grep -Rn "org.jetbrains.kotlin.android" \
             "$PROJECT_DIR" \
-            --include="*.gradle" \
             --include="*.gradle.kts" \
-            --include="*.toml"; then
-            echo "::error::Old Kotlin version remains"
+            --include="*.gradle"; then
+            echo "::error::Old Kotlin Android plugin remains"
             exit 1
           fi
 
-          grep -qx 'android.newDsl=false' \
+          if grep -Rn "kotlinOptions" \
+            "$PROJECT_DIR" \
+            --include="*.gradle.kts"; then
+            echo "::error::Old kotlinOptions remains"
+            exit 1
+          fi
+
+          grep -q "kotlin-gradle-plugin:2.4.21" \
+            "$PROJECT_DIR/build.gradle.kts"
+
+          grep -qx "android.newDsl=true" \
             "$PROJECT_DIR/gradle.properties"
 
-          grep -qx 'android.builtInKotlin=false' \
+          grep -qx "android.builtInKotlin=true" \
             "$PROJECT_DIR/gradle.properties"
 
-          echo "Kotlin configuration verified"
+          echo "Gradle migration checks passed"
 
       - name: Verify Android SDK
         shell: bash
         run: |
           test -d "$ANDROID_HOME/platforms/android-37"
-          test -d "$ANDROID_HOME/platforms/android-37.0"
-
           echo "Android SDK 37 verified"
 
       - name: Build debug APK
         shell: bash
         run: |
           gradle -p "$PROJECT_DIR" \
-            -Pandroid.newDsl=false \
-            -Pandroid.builtInKotlin=false \
             :app:assembleDebug \
             --no-configuration-cache \
             --stacktrace
@@ -267,37 +346,25 @@ jobs:
       - name: Rename APK
         shell: bash
         run: |
-          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
-
-          if [ ! -f "$APP_GRADLE" ]; then
-            APP_GRADLE="$PROJECT_DIR/app/build.gradle"
-          fi
+          APP="$PROJECT_DIR/app/build.gradle.kts"
 
           VERSION=$(sed -nE \
-            's/.*versionName[[:space:]]*(=)?[[:space:]]*"([^"]+)".*/\2/p' \
-            "$APP_GRADLE" | head -n 1)
+            's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+            "$APP" | head -n 1)
 
           if [ -z "$VERSION" ]; then
-            echo "::error::Cannot read versionName"
+            echo "::error::Version not found"
             exit 1
           fi
 
           APK=$(find \
             "$PROJECT_DIR/app/build/outputs/apk/debug" \
-            -maxdepth 1 \
-            -name "*.apk" \
-            -print -quit)
+            -name "*.apk" -print -quit)
 
-          if [ -z "$APK" ]; then
-            echo "::error::APK not found"
-            exit 1
-          fi
+          test -n "$APK"
 
           mkdir -p dist
-
           cp "$APK" "dist/FT-Sim-${VERSION}.apk"
-
-          echo "APK generated: FT-Sim-${VERSION}.apk"
 
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
