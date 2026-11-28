@@ -29,23 +29,24 @@ jobs:
           import glob, os, re, sys
 
           archives = glob.glob("FT-Sim-*.zip")
-          versioned = []
-          for path in archives:
-              match = re.fullmatch(r"FT-Sim-(\d+(?:\.\d+){1,3})\.zip", os.path.basename(path), re.I)
+          candidates = []
+          for archive in archives:
+              match = re.fullmatch(r"FT-Sim-(\d+(?:\.\d+){1,3})\.zip", os.path.basename(archive), re.I)
               if match:
-                  version = tuple(int(part) for part in match.group(1).split('.'))
-                  versioned.append((version, path, match.group(1)))
+                  version_text = match.group(1)
+                  version = tuple(int(part) for part in version_text.split("."))
+                  candidates.append((version, archive, version_text))
 
-          if not versioned:
-              print("::error::No versioned FT-Sim-x.y.z.zip archive found at repository root.")
+          if not candidates:
+              print("::error::No FT-Sim-x.y.z.zip archive found at repository root.")
               sys.exit(1)
 
-          versioned.sort(key=lambda item: item[0])
-          version, path, version_text = versioned[-1]
-          print(f"Selected source: {path} (version {version_text})")
+          candidates.sort(key=lambda item: item[0])
+          _, archive, version = candidates[-1]
+          print(f"Selected {archive}, version {version}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"zip={path}\n")
-              output.write(f"version={version_text}\n")
+              output.write(f"zip={archive}\n")
+              output.write(f"version={version}\n")
           PY
 
       - name: Set up Java 17
@@ -54,22 +55,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Verify Android SDK 35
+      - name: Install Android API 37
         shell: bash
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
-            echo "::error::Android SDK Platform 35 is not installed on this runner."
-            ls -la "$SDK_ROOT/platforms" || true
-            exit 1
-          fi
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-37" "build-tools;36.0.0"
+          test -d "$ANDROID_HOME/platforms/android-37"
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
       - name: Extract selected FT Sim version
         id: project
@@ -80,51 +79,61 @@ jobs:
 
           SETTINGS="$(find "$RUNNER_TEMP/ft-sim-source" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.gradle/*' -print -quit)"
           if [ -z "$SETTINGS" ]; then
-            echo "::error::No Gradle settings file found in ${{ steps.source.outputs.zip }}"
+            echo "::error::No Gradle settings file found in the selected ZIP."
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$SETTINGS")"
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::Android app module not found in selected archive."
+            echo "::error::Android app module not found in selected ZIP."
             exit 1
           fi
 
-          echo "Project directory: $PROJECT_DIR"
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Verify project version matches selected ZIP
+      - name: Verify project version matches ZIP
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+          ZIP_VERSION: ${{ steps.source.outputs.version }}
         run: |
-          PROJECT_DIR="${{ steps.project.outputs.dir }}"
-          GRADLE_FILE="$PROJECT_DIR/app/build.gradle.kts"
-          [ -f "$GRADLE_FILE" ] || GRADLE_FILE="$PROJECT_DIR/app/build.gradle"
-          APP_VERSION="$(sed -nE 's/.*versionName[[:space:]]*(=)?[[:space:]]*["\x27]([^"\x27]+)["\x27].*/\2/p' "$GRADLE_FILE" | head -n 1)"
-          if [ -z "$APP_VERSION" ]; then
-            echo "::error::Cannot read app versionName from $GRADLE_FILE"
-            exit 1
-          fi
-          if [ "$APP_VERSION" != "${{ steps.source.outputs.version }}" ]; then
-            echo "::error::ZIP version (${{ steps.source.outputs.version }}) differs from app versionName ($APP_VERSION). Rename/update the source archive so both versions match."
-            exit 1
-          fi
-          echo "Confirmed source and app version: $APP_VERSION"
+          python3 <<'PY'
+          import os, pathlib, re, sys
+          project = pathlib.Path(os.environ["PROJECT_DIR"])
+          gradle_file = project / "app/build.gradle.kts"
+          if not gradle_file.exists():
+              gradle_file = project / "app/build.gradle"
+          content = gradle_file.read_text()
+          match = re.search(r'versionName\s*=\s*["\']([^"\']+)["\']', content)
+          if not match:
+              print(f"::error::Cannot read versionName from {gradle_file}")
+              sys.exit(1)
+          app_version = match.group(1)
+          zip_version = os.environ["ZIP_VERSION"]
+          if app_version != zip_version:
+              print(f"::error::ZIP version {zip_version} does not match app versionName {app_version}")
+              sys.exit(1)
+          print(f"Verified version {app_version}")
+          PY
 
       - name: Build debug APK
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
         run: |
-          cd "${{ steps.project.outputs.dir }}"
+          cd "$PROJECT_DIR"
           gradle --no-daemon clean :app:assembleDebug
 
       - name: Prepare versioned APK
         id: apk
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+          VERSION: ${{ steps.source.outputs.version }}
         run: |
-          PROJECT_DIR="${{ steps.project.outputs.dir }}"
-          VERSION="${{ steps.source.outputs.version }}"
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$APK" ]; then
-            echo "::error::Expected APK not found: $APK"
+            echo "::error::APK not found: $APK"
             find "$PROJECT_DIR/app/build/outputs" -type f -name '*.apk' -print || true
             exit 1
           fi
