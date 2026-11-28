@@ -1,4 +1,3 @@
-
 name: Build FT Sim 0.1.2
 
 on:
@@ -20,94 +19,69 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Récupération du dépôt
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Java 17
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      # 3. Installation des outils Android
+      # Android SDK : v4 évite le paquet obsolète "tools"
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          accept-android-sdk-licenses: false
+          packages: "platform-tools"
+          accept-android-sdk-licenses: true
 
-      # 4. Acceptation des licences
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          set -e
-          SDKMANAGER="$(command -v sdkmanager)"
-
-          yes | "$SDKMANAGER" --licenses || true
-
-      # 5. Installation Android 17 API 37
-      - name: Install Android SDK Platform 37
+      # API 37 est publiée sous le nom android-37.0
+      - name: Install Android SDK 37
         shell: bash
         run: |
           set -e
 
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           SDKMANAGER="$(command -v sdkmanager)"
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
 
-          echo "Installing Android API 37.0"
-
-          "$SDKMANAGER" --channel=3 --install \
-            "platform-tools" \
-            "platforms;android-37.0"
+          "$SDKMANAGER" --install "platforms;android-37.0"
 
           PLATFORM="$SDK_ROOT/platforms/android-37.0"
 
-          if [ ! -d "$PLATFORM" ]; then
-            echo "::error::Android SDK Platform 37.0 not installed"
-            "$SDKMANAGER" --list --channel=3
+          if [ ! -f "$PLATFORM/android.jar" ]; then
+            echo "::error::Android API 37.0 installation incomplete"
             exit 1
           fi
 
-          # Compatibilité avec les outils qui recherchent android-37
+          # AGP recherche android-37 pour compileSdk 37
           if [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
             ln -s android-37.0 "$SDK_ROOT/platforms/android-37"
           fi
 
-          echo "Android SDK API 37 installed successfully"
+          echo "Android API 37 installed:"
           ls -la "$SDK_ROOT/platforms"
 
-      # 6. Gradle 9.3.1
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
-      # 7. Vérification des outils
       - name: Verify build environment
-        shell: bash
         run: |
           java -version
           gradle --version
           sdkmanager --list_installed
 
-      # 8. Extraction de l'archive
       - name: Extract FT Sim 0.1.2
         shell: bash
         run: |
           set -e
-
-          if [ ! -f "FT-Sim-0.1.2.zip" ]; then
-            echo "::error::FT-Sim-0.1.2.zip not found"
-            exit 1
-          fi
+          test -f FT-Sim-0.1.2.zip
 
           mkdir -p source
           unzip -q FT-Sim-0.1.2.zip -d source
 
-      # 9. Localisation du projet Android
       - name: Locate Android project
-        id: project
         shell: bash
         run: |
           set -e
@@ -118,7 +92,7 @@ jobs:
           \) -print -quit)
 
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::Android project not found"
+            echo "::error::Android Gradle project not found"
             exit 1
           fi
 
@@ -126,14 +100,13 @@ jobs:
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
              [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::Android app module not found"
+            echo "::error::App module not found"
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Located project: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
-      # 10. Vérification de la version et du SDK
       - name: Verify FT Sim configuration
         shell: bash
         run: |
@@ -144,8 +117,8 @@ jobs:
           import sys
 
           project = pathlib.Path(os.environ["PROJECT_DIR"])
-
           gradle_file = project / "app/build.gradle.kts"
+
           if not gradle_file.exists():
               gradle_file = project / "app/build.gradle"
 
@@ -171,7 +144,6 @@ jobs:
           print("compileSdk:", sdk.group(1))
           PY
 
-      # 11. Compilation
       - name: Build debug APK
         shell: bash
         run: |
@@ -182,7 +154,6 @@ jobs:
             clean \
             :app:assembleDebug
 
-      # 12. Vérification de l'APK
       - name: Verify APK
         shell: bash
         run: |
@@ -190,13 +161,11 @@ jobs:
 
           if [ ! -f "$APK" ]; then
             echo "::error::APK was not generated"
-            find "$PROJECT_DIR/app/build/outputs" -type f -name "*.apk" || true
             exit 1
           fi
 
           ls -lh "$APK"
 
-      # 13. Publication
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
         with:
