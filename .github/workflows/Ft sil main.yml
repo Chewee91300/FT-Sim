@@ -31,9 +31,19 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set +e
+          yes | sdkmanager --licenses
+          result=${PIPESTATUS[1]}
+          if [ "$result" -ne 0 ]; then
+            echo "SDK license acceptance failed"
+            exit "$result"
+          fi
+
       - name: Install Android API 37
         run: |
-          yes | sdkmanager --licenses
           sdkmanager "platforms;android-37" "build-tools;36.0.0"
 
       - name: Set up Gradle 9.3.1
@@ -49,7 +59,8 @@ jobs:
 
           SETTINGS=$(find source -type f \
             \( -name settings.gradle.kts \
-            -o -name settings.gradle \) -print -quit)
+            -o -name settings.gradle \) \
+            -print -quit)
 
           if [ -z "$SETTINGS" ]; then
             echo "Gradle project not found"
@@ -71,13 +82,11 @@ jobs:
 
           root = Path(os.environ["PROJECT_DIR"])
 
-          # Upgrade Android Gradle Plugin
           build = root / "build.gradle.kts"
           content = build.read_text()
 
           content = content.replace("8.7.3", "9.1.1")
 
-          # Upgrade Kotlin Gradle Plugin
           content = re.sub(
               r'(id\(["\']org\.jetbrains\.kotlin\.android["\']\)\s+version\s+["\'])[^"\']+',
               r'\g<1>2.2.10',
@@ -86,7 +95,6 @@ jobs:
 
           build.write_text(content)
 
-          # Update Android compile SDK
           app = root / "app" / "build.gradle.kts"
           content = app.read_text()
 
@@ -98,7 +106,6 @@ jobs:
 
           app.write_text(content)
 
-          # Keep external Kotlin plugin enabled with AGP 9
           properties = root / "gradle.properties"
           content = properties.read_text() if properties.exists() else ""
 
