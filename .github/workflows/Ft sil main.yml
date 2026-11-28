@@ -37,11 +37,6 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::SDK Manager not found"
-            exit 1
-          fi
-
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
           STATUS=$?
@@ -58,21 +53,15 @@ jobs:
 
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "platforms;android-37.0"
+            "platforms;android-37.0" \
+            "build-tools;36.0.0"
 
-          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ]; then
-            echo "::error::Android SDK 37.0 installation failed"
-            exit 1
-          fi
+          test -d "$ANDROID_HOME/platforms/android-37.0"
 
-          # Android Gradle Plugin expects android-37.
-          # SDK Manager installs the platform as android-37.0.
           ln -sfn android-37.0 \
             "$ANDROID_HOME/platforms/android-37"
 
-          echo "Installed Android SDK:"
-          ls -ld "$ANDROID_HOME/platforms/android-37" \
-                 "$ANDROID_HOME/platforms/android-37.0"
+          echo "Android SDK 37 installed"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -83,7 +72,6 @@ jobs:
         shell: bash
         run: |
           mkdir -p source
-
           unzip -q FT-Sim-0.1.0.zip -d source
 
           SETTINGS=$(find source -type f \
@@ -97,7 +85,6 @@ jobs:
           fi
 
           PROJECT_DIR="$(dirname "$SETTINGS")"
-
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
@@ -108,7 +95,7 @@ jobs:
 
           echo "Project: $PROJECT_DIR"
 
-      - name: Configure AGP 9 compatibility
+      - name: Configure Android and Kotlin
         shell: bash
         run: |
           python3 <<'PY'
@@ -121,30 +108,48 @@ jobs:
           files = (
               list(root.rglob("*.gradle"))
               + list(root.rglob("*.gradle.kts"))
-              + list(root.rglob("libs.versions.toml"))
+              + list(root.rglob("*.toml"))
           )
+
+          kotlin_versions_found = 0
 
           for path in files:
               original = path.read_text()
-              content = original.replace("8.7.3", "9.1.1")
+              lines = original.splitlines(keepends=True)
+              updated_lines = []
 
-              content = re.sub(
-                  r'(id\(["\']org\.jetbrains\.kotlin\.android["\']\)\s+version\s+["\'])[^"\']+',
-                  r'\g<1>2.2.10',
-                  content
-              )
+              for line in lines:
+                  # Update AGP version.
+                  line = line.replace("8.7.3", "9.1.1")
 
-              if path.name == "libs.versions.toml":
-                  content = re.sub(
-                      r'(?m)^(\s*kotlin\s*=\s*")[^"]+(")',
-                      r'\g<1>2.2.10\2',
-                      content
-                  )
+                  # Align Kotlin plugin and Kotlin dependencies.
+                  if "kotlin" in line.lower():
+                      new_line = re.sub(
+                          r'(?<![\d.])2\.\d+(?:\.\d+)?',
+                          "2.4.21",
+                          line
+                      )
 
-              if content != original:
-                  path.write_text(content)
+                      if new_line != line:
+                          kotlin_versions_found += 1
+
+                      line = new_line
+
+                  updated_lines.append(line)
+
+              updated = "".join(updated_lines)
+
+              if updated != original:
+                  path.write_text(updated)
                   print("Updated:", path.relative_to(root))
 
+          if kotlin_versions_found == 0:
+              raise SystemExit(
+                  "No Kotlin version declarations found. "
+                  "Refusing to build with an unverified compiler version."
+              )
+
+          # Disable AGP 9 new DSL and built-in Kotlin.
           properties = root / "gradle.properties"
 
           props = (
@@ -164,6 +169,7 @@ jobs:
 
           properties.write_text(props)
 
+          # Set compileSdk 37.
           app_candidates = [
               root / "app/build.gradle.kts",
               root / "app/build.gradle"
@@ -197,22 +203,40 @@ jobs:
 
           app.write_text(content)
 
-          print("AGP compatibility configured")
-          print("Kotlin compatibility configured")
+          print("Kotlin version: 2.4.21")
+          print("AGP version: 9.1.1")
           print("compileSdk: 37")
+          print("AGP legacy compatibility enabled")
           PY
 
-      - name: Verify Android configuration
+      - name: Verify Kotlin configuration
         shell: bash
         run: |
-          echo "===== SDK ====="
+          echo "===== KOTLIN DECLARATIONS ====="
 
-          test -d "$ANDROID_HOME/platforms/android-37"
-          test -d "$ANDROID_HOME/platforms/android-37.0"
+          grep -Rn -i "kotlin" "$PROJECT_DIR" \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.toml" || true
 
-          echo "===== GRADLE PROPERTIES ====="
+          echo "===== VERSION CHECK ====="
 
-          cat "$PROJECT_DIR/gradle.properties"
+          if ! grep -Rn "2.4.21" "$PROJECT_DIR" \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.toml" | grep -qi kotlin; then
+            echo "::error::Kotlin 2.4.21 not found"
+            exit 1
+          fi
+
+          if grep -Rn -E 'kotlin.*2\.2\.0|2\.2\.0.*kotlin' \
+            "$PROJECT_DIR" \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.toml"; then
+            echo "::error::Old Kotlin version remains"
+            exit 1
+          fi
 
           grep -qx 'android.newDsl=false' \
             "$PROJECT_DIR/gradle.properties"
@@ -220,7 +244,15 @@ jobs:
           grep -qx 'android.builtInKotlin=false' \
             "$PROJECT_DIR/gradle.properties"
 
-          echo "===== CONFIGURATION VERIFIED ====="
+          echo "Kotlin configuration verified"
+
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+
+          echo "Android SDK 37 verified"
 
       - name: Build debug APK
         shell: bash
@@ -250,8 +282,11 @@ jobs:
             exit 1
           fi
 
-          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/debug" \
-            -maxdepth 1 -name "*.apk" -print -quit)
+          APK=$(find \
+            "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -maxdepth 1 \
+            -name "*.apk" \
+            -print -quit)
 
           if [ -z "$APK" ]; then
             echo "::error::APK not found"
@@ -262,7 +297,7 @@ jobs:
 
           cp "$APK" "dist/FT-Sim-${VERSION}.apk"
 
-          echo "Generated FT-Sim-${VERSION}.apk"
+          echo "APK generated: FT-Sim-${VERSION}.apk"
 
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
