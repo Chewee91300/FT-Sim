@@ -58,10 +58,21 @@ jobs:
 
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "platforms;android-37" \
-            "build-tools;36.0.0"
+            "platforms;android-37.0"
 
-          test -d "$ANDROID_HOME/platforms/android-37"
+          if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ]; then
+            echo "::error::Android SDK 37.0 installation failed"
+            exit 1
+          fi
+
+          # Android Gradle Plugin expects android-37.
+          # SDK Manager installs the platform as android-37.0.
+          ln -sfn android-37.0 \
+            "$ANDROID_HOME/platforms/android-37"
+
+          echo "Installed Android SDK:"
+          ls -ld "$ANDROID_HOME/platforms/android-37" \
+                 "$ANDROID_HOME/platforms/android-37.0"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -134,7 +145,6 @@ jobs:
                   path.write_text(content)
                   print("Updated:", path.relative_to(root))
 
-          # Disable AGP 9 built-in Kotlin and new DSL.
           properties = root / "gradle.properties"
 
           props = (
@@ -154,7 +164,6 @@ jobs:
 
           properties.write_text(props)
 
-          # Set compileSdk to API 37.
           app_candidates = [
               root / "app/build.gradle.kts",
               root / "app/build.gradle"
@@ -189,19 +198,20 @@ jobs:
           app.write_text(content)
 
           print("AGP compatibility configured")
-          print("Kotlin: 2.2.10")
-          print("Built-in Kotlin: disabled")
-          print("New DSL: disabled")
+          print("Kotlin compatibility configured")
           print("compileSdk: 37")
           PY
 
       - name: Verify Android configuration
         shell: bash
         run: |
-          echo "===== PROJECT ====="
-          echo "$PROJECT_DIR"
+          echo "===== SDK ====="
+
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/platforms/android-37.0"
 
           echo "===== GRADLE PROPERTIES ====="
+
           cat "$PROJECT_DIR/gradle.properties"
 
           grep -qx 'android.newDsl=false' \
