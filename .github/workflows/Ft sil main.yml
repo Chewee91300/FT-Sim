@@ -30,17 +30,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          set +e
-          yes | sdkmanager --licenses
-          result=${PIPESTATUS[1]}
-          if [ "$result" -ne 0 ]; then
-            echo "SDK license acceptance failed"
-            exit "$result"
-          fi
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
 
       - name: Install Android API 37
         run: |
@@ -55,6 +47,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p source
+
           unzip -q FT-Sim-0.1.0.zip -d source
 
           SETTINGS=$(find source -type f \
@@ -68,6 +61,7 @@ jobs:
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS")
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           echo "Project: $PROJECT_DIR"
@@ -107,15 +101,20 @@ jobs:
           app.write_text(content)
 
           properties = root / "gradle.properties"
-          content = properties.read_text() if properties.exists() else ""
+
+          content = (
+              properties.read_text()
+              if properties.exists()
+              else ""
+          )
 
           if "android.builtInKotlin=" not in content:
               content += "\nandroid.builtInKotlin=false\n"
 
           properties.write_text(content)
 
-          print("Android Gradle Plugin: 9.1.1")
-          print("Kotlin Gradle Plugin: 2.2.10")
+          print("AGP: 9.1.1")
+          print("Kotlin: 2.2.10")
           print("compileSdk: 37")
           PY
 
