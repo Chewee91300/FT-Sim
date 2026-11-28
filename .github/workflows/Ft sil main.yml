@@ -18,6 +18,10 @@ jobs:
     name: Build FT Sim APK
     runs-on: ubuntu-latest
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Checkout FT Sim
         uses: actions/checkout@v4
@@ -28,26 +32,42 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
-
-      - name: Install Android API 37
+      - name: Accept Android SDK licenses
+        shell: bash
         run: |
-          sdkmanager "platforms;android-37" "build-tools;36.0.0"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-      - name: Set up Gradle 9.3.1
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "SDK Manager not found"
+            exit 1
+          fi
+
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses
+          STATUS=$?
+          set -o pipefail
+
+          if [ "$STATUS" -ne 0 ]; then
+            exit "$STATUS"
+          fi
+
+      - name: Install Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "8.9"
 
       - name: Extract FT Sim project
         shell: bash
         run: |
           mkdir -p source
-
           unzip -q FT-Sim-0.1.0.zip -d source
 
           SETTINGS=$(find source -type f \
@@ -56,49 +76,66 @@ jobs:
             -print -quit)
 
           if [ -z "$SETTINGS" ]; then
-            echo "Gradle project not found"
+            echo "Gradle settings file not found"
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
+          PROJECT_DIR="$(dirname "$SETTINGS")"
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          echo "Project: $PROJECT_DIR"
+          echo "Project found: $PROJECT_DIR"
 
-      - name: Upgrade Android build configuration
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
+             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "Android app module not found"
+            exit 1
+          fi
+
+      - name: Configure Android SDK 37
         shell: bash
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import re
           import os
+          import re
 
           root = Path(os.environ["PROJECT_DIR"])
 
-          build = root / "build.gradle.kts"
-          content = build.read_text()
+          candidates = [
+              root / "app" / "build.gradle.kts",
+              root / "app" / "build.gradle"
+          ]
 
-          content = content.replace("8.7.3", "9.1.1")
-
-          content = re.sub(
-              r'(id\(["\']org\.jetbrains\.kotlin\.android["\']\)\s+version\s+["\'])[^"\']+',
-              r'\g<1>2.2.10',
-              content
+          app = next(
+              (p for p in candidates if p.exists()),
+              None
           )
 
-          build.write_text(content)
+          if app is None:
+              raise SystemExit("App Gradle file not found")
 
-          app = root / "app" / "build.gradle.kts"
           content = app.read_text()
 
-          content = re.sub(
-              r'compileSdk\s*=\s*\d+',
-              'compileSdk = 37',
-              content
+          declaration = (
+              "compileSdk = 37"
+              if app.suffix == ".kts"
+              else "compileSdk 37"
           )
 
-          app.write_text(content)
+          updated, count = re.subn(
+              r'compileSdk\s*(?:=\s*)?\d+',
+              declaration,
+              content,
+              count=1
+          )
+
+          if count != 1:
+              raise SystemExit(
+                  "Unable to update compileSdk safely"
+              )
+
+          app.write_text(updated)
 
           properties = root / "gradle.properties"
 
@@ -108,38 +145,61 @@ jobs:
               else ""
           )
 
-          if "android.builtInKotlin=" not in content:
-              content += "\nandroid.builtInKotlin=false\n"
+          if "android.suppressUnsupportedCompileSdk" not in content:
+              content += (
+                  "\nandroid.suppressUnsupportedCompileSdk=37\n"
+              )
 
           properties.write_text(content)
 
-          print("AGP: 9.1.1")
-          print("Kotlin: 2.2.10")
-          print("compileSdk: 37")
+          print("compileSdk configured: 37")
+          print("Original AGP and Kotlin versions preserved")
           PY
+
+      - name: Verify build configuration
+        run: |
+          echo "Gradle project: $PROJECT_DIR"
+          cat "$PROJECT_DIR/gradle.properties"
+          grep -n "compileSdk" "$PROJECT_DIR/app/build.gradle.kts" || true
 
       - name: Build debug APK
         run: |
-          gradle -p "$PROJECT_DIR" :app:assembleDebug
+          gradle -p "$PROJECT_DIR" \
+            :app:assembleDebug \
+            --stacktrace
 
-      - name: Rename APK with FT Sim version
+      - name: Rename APK
         shell: bash
         run: |
+          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
+
+          if [ ! -f "$APP_GRADLE" ]; then
+            APP_GRADLE="$PROJECT_DIR/app/build.gradle"
+          fi
+
           VERSION=$(sed -nE \
-            's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
-            "$PROJECT_DIR/app/build.gradle.kts" | head -n 1)
+            's/.*versionName[[:space:]]*(=)?[[:space:]]*"([^"]+)".*/\2/p' \
+            "$APP_GRADLE" | head -n 1)
 
           if [ -z "$VERSION" ]; then
-            echo "Unable to read versionName"
+            echo "Cannot read application version"
+            exit 1
+          fi
+
+          APK=$(find \
+            "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -maxdepth 1 -name "*.apk" -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "APK not found"
             exit 1
           fi
 
           mkdir -p dist
 
-          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" \
-            "dist/FT-Sim-${VERSION}.apk"
+          cp "$APK" "dist/FT-Sim-${VERSION}.apk"
 
-          echo "APK generated: FT-Sim-${VERSION}.apk"
+          echo "Generated FT-Sim-${VERSION}.apk"
 
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
