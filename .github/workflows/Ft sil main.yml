@@ -1,4 +1,4 @@
-name: FT Sim - Android Build
+name: Build FT Sim
 
 on:
   push:
@@ -6,9 +6,11 @@ on:
       - main
     paths:
       - "FT-Sim-0.1.2.zip"
-      - ".github/workflows/android.yml"
-
+      - ".github/workflows/**"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -25,10 +27,18 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 37
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-37"
+
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: "9.3.1"
 
       - name: Extract FT Sim source
         run: |
@@ -45,20 +55,24 @@ jobs:
           \) -print -quit)
 
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "Android Gradle project not found"
+            echo "::error::Android project not found"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
+      - name: Verify Gradle version
+        run: gradle --version
+
       - name: Build debug APK
-        run: gradle -p "$PROJECT_DIR" assembleDebug
+        run: |
+          gradle -p "$PROJECT_DIR" --no-daemon clean assembleDebug
 
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
         with:
-          name: FT-Sim-debug
+          name: FT-Sim-0.1.2
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
