@@ -3,28 +3,50 @@ name: FT Sim - Android Build
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "FT-Sim-0.1.0.zip"
-      - ".github/workflows/**"
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   build:
-    name: Build FT Sim APK
-    runs-on: ubuntu-latest
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    name: Build latest FT Sim version
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout FT Sim
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Select latest FT Sim ZIP
+        id: source
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import glob, os, re, sys
+
+          archives = glob.glob("FT-Sim-*.zip")
+          versioned = []
+          for path in archives:
+              match = re.fullmatch(r"FT-Sim-(\d+(?:\.\d+){1,3})\.zip", os.path.basename(path), re.I)
+              if match:
+                  version = tuple(int(part) for part in match.group(1).split('.'))
+                  versioned.append((version, path, match.group(1)))
+
+          if not versioned:
+              print("::error::No versioned FT-Sim-x.y.z.zip archive found at repository root.")
+              sys.exit(1)
+
+          versioned.sort(key=lambda item: item[0])
+          version, path, version_text = versioned[-1]
+          print(f"Selected source: {path} (version {version_text})")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"zip={path}\n")
+              output.write(f"version={version_text}\n")
+          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -32,344 +54,105 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Accept Android SDK licenses
-        shell: bash
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            --sdk_root="$ANDROID_HOME" --licenses || true
-
-      - name: Install Android SDK 37
-        shell: bash
-        run: |
-          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          "$SDK" --sdk_root="$ANDROID_HOME" \
-            "platform-tools" \
-            "platforms;android-37.0" \
-            "build-tools;36.0.0"
-
-          test -d "$ANDROID_HOME/platforms/android-37.0"
-
-          ln -sfn android-37.0 \
-            "$ANDROID_HOME/platforms/android-37"
-
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "8.9"
 
-      - name: Extract FT Sim project
+      - name: Verify Android SDK 35
         shell: bash
         run: |
-          mkdir -p source
-          unzip -q FT-Sim-0.1.0.zip -d source
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
+            echo "::error::Android SDK Platform 35 is not installed on this runner."
+            ls -la "$SDK_ROOT/platforms" || true
+            exit 1
+          fi
 
-          SETTINGS=$(find source -type f \
-            \( -name settings.gradle.kts \
-            -o -name settings.gradle \) \
-            -print -quit)
+      - name: Extract selected FT Sim version
+        id: project
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ft-sim-source"
+          unzip -q "${{ steps.source.outputs.zip }}" -d "$RUNNER_TEMP/ft-sim-source"
 
+          SETTINGS="$(find "$RUNNER_TEMP/ft-sim-source" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.gradle/*' -print -quit)"
           if [ -z "$SETTINGS" ]; then
-            echo "::error::Gradle settings file missing"
+            echo "::error::No Gradle settings file found in ${{ steps.source.outputs.zip }}"
             exit 1
           fi
 
-          ROOT="$(dirname "$SETTINGS")"
-
-          test -f "$ROOT/app/build.gradle.kts"
-
-          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
-
-      - name: Migrate Gradle configuration to AGP 9
-        shell: bash
-        run: |
-          python3 <<'PY'
-          from pathlib import Path
-          import os
-          import re
-
-          root = Path(os.environ["PROJECT_DIR"])
-
-          files = (
-              list(root.rglob("*.gradle.kts"))
-              + list(root.rglob("*.gradle"))
-              + list(root.rglob("*.toml"))
-          )
-
-          def remove_blocks(text, name):
-              pattern = re.compile(r'\b' + name + r'\s*\{')
-              while True:
-                  match = pattern.search(text)
-                  if not match:
-                      break
-
-                  start = match.start()
-                  opening = text.find("{", match.start())
-                  depth = 0
-                  end = None
-
-                  for i in range(opening, len(text)):
-                      if text[i] == "{":
-                          depth += 1
-                      elif text[i] == "}":
-                          depth -= 1
-                          if depth == 0:
-                              end = i + 1
-                              break
-
-                  if end is None:
-                      raise RuntimeError(
-                          f"Unclosed {name} block"
-                      )
-
-                  text = text[:start] + text[end:]
-
-              return text
-
-          # Remove the obsolete Kotlin Android plugin.
-          plugin_patterns = [
-              r'^\s*alias\s*\(\s*libs\.plugins\.kotlin\.android\s*\).*\n?',
-              r'^\s*id\s*\(\s*["\']org\.jetbrains\.kotlin\.android["\']\s*\).*\n?',
-              r'^\s*kotlin\s*\(\s*["\']android["\']\s*\).*\n?',
-              r'^\s*id\s*\(\s*["\']kotlin-android["\']\s*\).*\n?',
-              r'^\s*alias\s*\(\s*libs\.plugins\.kotlin\.android\s*\)\s*apply\s+false.*\n?'
-          ]
-
-          for path in files:
-              original = path.read_text()
-              updated = original
-
-              if path.suffix == ".toml":
-                  updated = re.sub(
-                      r'^\s*(?:kotlin-android|kotlin\.android)\s*=.*\n?',
-                      '',
-                      updated,
-                      flags=re.MULTILINE
-                  )
-              else:
-                  for pattern in plugin_patterns:
-                      updated = re.sub(
-                          pattern, '', updated,
-                          flags=re.MULTILINE
-                      )
-
-                  # Remove legacy Kotlin compiler configuration.
-                  updated = remove_blocks(
-                      updated, "kotlinOptions"
-                  )
-
-              if updated != original:
-                  path.write_text(updated)
-                  print("Migrated:", path.relative_to(root))
-
-          # Ensure the Android application module uses Java 17.
-          app = root / "app/build.gradle.kts"
-          content = app.read_text()
-
-          android_match = re.search(
-              r'\bandroid\s*\{', content
-          )
-
-          if not android_match:
-              raise RuntimeError("Android DSL block missing")
-
-          opening = content.find("{", android_match.start())
-          depth = 0
-          closing = None
-
-          for i in range(opening, len(content)):
-              if content[i] == "{":
-                  depth += 1
-              elif content[i] == "}":
-                  depth -= 1
-                  if depth == 0:
-                      closing = i
-                      break
-
-          if closing is None:
-              raise RuntimeError("Android DSL block not closed")
-
-          android_block = content[opening:closing]
-
-          compile_options = """
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-          """
-
-          if "compileOptions" not in android_block:
-              content = (
-                  content[:closing]
-                  + compile_options
-                  + "\n"
-                  + content[closing:]
-              )
-
-          else:
-              content = re.sub(
-                  r'sourceCompatibility\s*=\s*JavaVersion\.VERSION_\d+',
-                  'sourceCompatibility = JavaVersion.VERSION_17',
-                  content
-              )
-              content = re.sub(
-                  r'targetCompatibility\s*=\s*JavaVersion\.VERSION_\d+',
-                  'targetCompatibility = JavaVersion.VERSION_17',
-                  content
-              )
-
-          content = re.sub(
-              r'compileSdk\s*=\s*\d+',
-              'compileSdk = 37',
-              content,
-              count=1
-          )
-
-          if "compileSdk = 37" not in content:
-              raise RuntimeError("compileSdk 37 configuration failed")
-
-          app.write_text(content)
-
-          # Update AGP version references.
-          for path in root.rglob("*.toml"):
-              text = path.read_text()
-              text = text.replace("8.7.3", "9.1.1")
-              path.write_text(text)
-
-          for path in root.rglob("*.gradle.kts"):
-              text = path.read_text()
-              text = text.replace("8.7.3", "9.1.1")
-              path.write_text(text)
-
-          for path in root.rglob("*.gradle"):
-              text = path.read_text()
-              text = text.replace("8.7.3", "9.1.1")
-              path.write_text(text)
-
-          # Pin Kotlin Gradle Plugin 2.4.21.
-          root_build = root / "build.gradle.kts"
-
-          if not root_build.exists():
-              raise RuntimeError(
-                  "Root build.gradle.kts missing"
-              )
-
-          text = root_build.read_text()
-
-          if "kotlin-gradle-plugin" not in text:
-              block = """
-          buildscript {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-              dependencies {
-                  classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
-              }
-          }
-
-          """
-              root_build.write_text(block + text)
-
-          # Enable modern Android DSL and built-in Kotlin.
-          properties = root / "gradle.properties"
-
-          existing = (
-              properties.read_text()
-              if properties.exists()
-              else ""
-          )
-
-          existing = "\n".join(
-              line for line in existing.splitlines()
-              if not line.startswith("android.newDsl=")
-              and not line.startswith("android.builtInKotlin=")
-          )
-
-          existing += "\nandroid.newDsl=true"
-          existing += "\nandroid.builtInKotlin=true\n"
-
-          properties.write_text(existing)
-
-          print("AGP 9.1.1 configured")
-          print("Kotlin Gradle Plugin 2.4.21 configured")
-          print("Built-in Kotlin enabled")
-          print("Modern Android DSL enabled")
-          print("Java 17 configured")
-          PY
-
-      - name: Verify Gradle migration
-        shell: bash
-        run: |
-          echo "Checking obsolete Kotlin configuration..."
-
-          if grep -Rn "org.jetbrains.kotlin.android" \
-            "$PROJECT_DIR" \
-            --include="*.gradle.kts" \
-            --include="*.gradle"; then
-            echo "::error::Old Kotlin Android plugin remains"
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "::error::Android app module not found in selected archive."
             exit 1
           fi
 
-          if grep -Rn "kotlinOptions" \
-            "$PROJECT_DIR" \
-            --include="*.gradle.kts"; then
-            echo "::error::Old kotlinOptions remains"
-            exit 1
-          fi
+          echo "Project directory: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          grep -q "kotlin-gradle-plugin:2.4.21" \
-            "$PROJECT_DIR/build.gradle.kts"
-
-          grep -qx "android.newDsl=true" \
-            "$PROJECT_DIR/gradle.properties"
-
-          grep -qx "android.builtInKotlin=true" \
-            "$PROJECT_DIR/gradle.properties"
-
-          echo "Gradle migration checks passed"
-
-      - name: Verify Android SDK
+      - name: Verify project version matches selected ZIP
         shell: bash
         run: |
-          test -d "$ANDROID_HOME/platforms/android-37"
-          echo "Android SDK 37 verified"
+          PROJECT_DIR="${{ steps.project.outputs.dir }}"
+          GRADLE_FILE="$PROJECT_DIR/app/build.gradle.kts"
+          [ -f "$GRADLE_FILE" ] || GRADLE_FILE="$PROJECT_DIR/app/build.gradle"
+          APP_VERSION="$(sed -nE 's/.*versionName[[:space:]]*(=)?[[:space:]]*["\x27]([^"\x27]+)["\x27].*/\2/p' "$GRADLE_FILE" | head -n 1)"
+          if [ -z "$APP_VERSION" ]; then
+            echo "::error::Cannot read app versionName from $GRADLE_FILE"
+            exit 1
+          fi
+          if [ "$APP_VERSION" != "${{ steps.source.outputs.version }}" ]; then
+            echo "::error::ZIP version (${{ steps.source.outputs.version }}) differs from app versionName ($APP_VERSION). Rename/update the source archive so both versions match."
+            exit 1
+          fi
+          echo "Confirmed source and app version: $APP_VERSION"
 
       - name: Build debug APK
         shell: bash
         run: |
-          gradle -p "$PROJECT_DIR" \
-            :app:assembleDebug \
-            --no-configuration-cache \
-            --stacktrace
+          cd "${{ steps.project.outputs.dir }}"
+          gradle --no-daemon clean :app:assembleDebug
 
-      - name: Rename APK
+      - name: Prepare versioned APK
+        id: apk
         shell: bash
         run: |
-          APP="$PROJECT_DIR/app/build.gradle.kts"
-
-          VERSION=$(sed -nE \
-            's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
-            "$APP" | head -n 1)
-
-          if [ -z "$VERSION" ]; then
-            echo "::error::Version not found"
+          PROJECT_DIR="${{ steps.project.outputs.dir }}"
+          VERSION="${{ steps.source.outputs.version }}"
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Expected APK not found: $APK"
+            find "$PROJECT_DIR/app/build/outputs" -type f -name '*.apk' -print || true
             exit 1
           fi
+          mkdir -p "$PROJECT_DIR/dist"
+          cp "$APK" "$PROJECT_DIR/dist/FT-Sim-${VERSION}.apk"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-          APK=$(find \
-            "$PROJECT_DIR/app/build/outputs/apk/debug" \
-            -name "*.apk" -print -quit)
-
-          test -n "$APK"
-
-          mkdir -p dist
-          cp "$APK" "dist/FT-Sim-${VERSION}.apk"
-
-      - name: Upload FT Sim APK
+      - name: Upload current FT Sim APK
         uses: actions/upload-artifact@v4
         with:
-          name: FT-Sim-APK
-          path: dist/FT-Sim-*.apk
+          name: FT-Sim-${{ steps.apk.outputs.version }}
+          path: ${{ steps.project.outputs.dir }}/dist/FT-Sim-*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Delete previous FT Sim build artifacts
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_ARTIFACT: FT-Sim-${{ steps.apk.outputs.version }}
+        shell: bash
+        run: |
+          echo "Keeping artifact: $CURRENT_ARTIFACT"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | select(.expired == false) | select(.name | startswith("FT-Sim-")) | [.id, .name] | @tsv' \
+            | while IFS=$'\t' read -r artifact_id artifact_name; do
+                if [ "$artifact_name" != "$CURRENT_ARTIFACT" ]; then
+                  echo "Deleting previous artifact: $artifact_name (ID $artifact_id)"
+                  gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
+                fi
+              done
