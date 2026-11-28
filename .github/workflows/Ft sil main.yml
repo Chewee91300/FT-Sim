@@ -1,3 +1,4 @@
+
 name: Build FT Sim
 
 on:
@@ -7,6 +8,7 @@ on:
     paths:
       - "FT-Sim-0.1.2.zip"
       - ".github/workflows/**"
+
   workflow_dispatch:
 
 permissions:
@@ -14,65 +16,158 @@ permissions:
 
 jobs:
   build:
-    name: Build FT Sim
+    name: Build FT Sim 0.1.2
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Récupération du dépôt
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Installation Java
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
+      # 3. Installation Android SDK et acceptation des licences
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
 
-      - name: Install Android API 37
+      # 4. Installation Android API 37
+      - name: Install Android SDK Platform 37
+        shell: bash
         run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-37"
+          set -e
+          sdkmanager --install "platforms;android-37"
+          test -d "$ANDROID_HOME/platforms/android-37"
 
+      # 5. Installation Gradle 9.3.1
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "9.3.1"
 
-      - name: Extract FT Sim source
+      # 6. Vérification des outils
+      - name: Verify build environment
         run: |
+          java -version
+          gradle --version
+          sdkmanager --list_installed
+
+      # 7. Extraction de FT Sim 0.1.2
+      - name: Extract FT Sim source
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f "FT-Sim-0.1.2.zip" ]; then
+            echo "::error::FT-Sim-0.1.2.zip not found at repository root"
+            exit 1
+          fi
+
           mkdir -p source
           unzip -q FT-Sim-0.1.2.zip -d source
 
+      # 8. Localisation du projet Android
       - name: Locate Android project
         id: project
         shell: bash
         run: |
+          set -e
+
           SETTINGS_FILE=$(find source -type f \( \
             -name "settings.gradle" -o \
             -name "settings.gradle.kts" \
           \) -print -quit)
 
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "::error::Android project not found"
+            echo "::error::Android Gradle project not found"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::App Gradle file not found"
+            exit 1
+          fi
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project located: $PROJECT_DIR"
 
-      - name: Verify Gradle version
-        run: gradle --version
-
-      - name: Build debug APK
+      # 9. Vérification de la version
+      - name: Verify FT Sim version
+        shell: bash
         run: |
-          gradle -p "$PROJECT_DIR" --no-daemon clean assembleDebug
+          python3 <<'PY'
+          import pathlib
+          import re
+          import sys
 
+          gradle_file = pathlib.Path(
+              "source/FT-Sim-0.1.2/app/build.gradle.kts"
+          )
+
+          if not gradle_file.exists():
+              print("::error::App Gradle file not found")
+              sys.exit(1)
+
+          content = gradle_file.read_text()
+
+          version = re.search(
+              r'versionName\s*=\s*"([^"]+)"',
+              content
+          )
+
+          compile_sdk = re.search(
+              r'compileSdk\s*=\s*(\d+)',
+              content
+          )
+
+          if not version or version.group(1) != "0.1.2":
+              print("::error::Incorrect FT Sim version")
+              sys.exit(1)
+
+          if not compile_sdk or int(compile_sdk.group(1)) < 37:
+              print("::error::compileSdk must be at least 37")
+              sys.exit(1)
+
+          print("FT Sim version:", version.group(1))
+          print("compileSdk:", compile_sdk.group(1))
+          PY
+
+      # 10. Compilation APK
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -e
+          gradle -p "$PROJECT_DIR" \
+            --no-daemon \
+            clean \
+            :app:assembleDebug
+
+      # 11. Vérification APK
+      - name: Verify APK
+        shell: bash
+        run: |
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK was not generated"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+      # 12. Publication APK
       - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
         with:
           name: FT-Sim-0.1.2
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
