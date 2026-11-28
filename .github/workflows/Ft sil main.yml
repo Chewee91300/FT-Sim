@@ -1,3 +1,4 @@
+
 name: FT Sim - Android Build
 
 on:
@@ -37,22 +38,30 @@ jobs:
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
           if [ ! -x "$SDKMANAGER" ]; then
-            echo "SDK Manager not found"
+            echo "::error::SDK Manager not found"
             exit 1
           fi
 
           set +o pipefail
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
+          STATUS=$?
           set -o pipefail
 
-      - name: Install Android SDK API 37
+          if [ "$STATUS" -ne 0 ]; then
+            exit "$STATUS"
+          fi
+
+      - name: Install Android SDK 37
         shell: bash
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            --sdk_root="$ANDROID_HOME" \
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "platforms;android-37.0" \
+            "platforms;android-37" \
             "build-tools;36.0.0"
+
+          test -d "$ANDROID_HOME/platforms/android-37"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -63,6 +72,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p source
+
           unzip -q FT-Sim-0.1.0.zip -d source
 
           SETTINGS=$(find source -type f \
@@ -71,22 +81,23 @@ jobs:
             -print -quit)
 
           if [ -z "$SETTINGS" ]; then
-            echo "Gradle settings file not found"
+            echo "::error::Gradle settings file not found"
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$SETTINGS")"
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
           if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
              [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "Android app module not found"
+            echo "::error::Android app module not found"
             exit 1
           fi
 
           echo "Project: $PROJECT_DIR"
 
-      - name: Configure Android build
+      - name: Configure AGP 9 compatibility
         shell: bash
         run: |
           python3 <<'PY'
@@ -97,16 +108,14 @@ jobs:
           root = Path(os.environ["PROJECT_DIR"])
 
           files = (
-              list(root.rglob("*.gradle")) +
-              list(root.rglob("*.gradle.kts")) +
-              list(root.rglob("libs.versions.toml"))
+              list(root.rglob("*.gradle"))
+              + list(root.rglob("*.gradle.kts"))
+              + list(root.rglob("libs.versions.toml"))
           )
 
           for path in files:
-              content = path.read_text()
-              original = content
-
-              content = content.replace("8.7.3", "9.1.1")
+              original = path.read_text()
+              content = original.replace("8.7.3", "9.1.1")
 
               content = re.sub(
                   r'(id\(["\']org\.jetbrains\.kotlin\.android["\']\)\s+version\s+["\'])[^"\']+',
@@ -114,27 +123,41 @@ jobs:
                   content
               )
 
-              content = re.sub(
-                  r'(?m)^(\s*(?:kotlin|kotlinAndroid|kotlin-android)\s*=\s*")[^"]+(")',
-                  r'\g<1>2.2.10\2',
-                  content
-              )
+              if path.name == "libs.versions.toml":
+                  content = re.sub(
+                      r'(?m)^(\s*kotlin\s*=\s*")[^"]+(")',
+                      r'\g<1>2.2.10\2',
+                      content
+                  )
 
               if content != original:
                   path.write_text(content)
                   print("Updated:", path.relative_to(root))
 
+          # Disable AGP 9 built-in Kotlin and new DSL.
           properties = root / "gradle.properties"
-          props = properties.read_text() if properties.exists() else ""
 
-          if "android.builtInKotlin=" not in props:
-              props += "\nandroid.builtInKotlin=false\n"
+          props = (
+              properties.read_text()
+              if properties.exists()
+              else ""
+          )
+
+          props = "\n".join(
+              line for line in props.splitlines()
+              if not line.strip().startswith("android.newDsl=")
+              and not line.strip().startswith("android.builtInKotlin=")
+          )
+
+          props += "\nandroid.newDsl=false\n"
+          props += "android.builtInKotlin=false\n"
 
           properties.write_text(props)
 
+          # Set compileSdk to API 37.
           app_candidates = [
-              root / "app" / "build.gradle.kts",
-              root / "app" / "build.gradle"
+              root / "app/build.gradle.kts",
+              root / "app/build.gradle"
           ]
 
           app = next(
@@ -165,18 +188,41 @@ jobs:
 
           app.write_text(content)
 
-          print("AGP: 9.1.1")
+          print("AGP compatibility configured")
           print("Kotlin: 2.2.10")
+          print("Built-in Kotlin: disabled")
+          print("New DSL: disabled")
           print("compileSdk: 37")
           PY
 
+      - name: Verify Android configuration
+        shell: bash
+        run: |
+          echo "===== PROJECT ====="
+          echo "$PROJECT_DIR"
+
+          echo "===== GRADLE PROPERTIES ====="
+          cat "$PROJECT_DIR/gradle.properties"
+
+          grep -qx 'android.newDsl=false' \
+            "$PROJECT_DIR/gradle.properties"
+
+          grep -qx 'android.builtInKotlin=false' \
+            "$PROJECT_DIR/gradle.properties"
+
+          echo "===== CONFIGURATION VERIFIED ====="
+
       - name: Build debug APK
+        shell: bash
         run: |
           gradle -p "$PROJECT_DIR" \
+            -Pandroid.newDsl=false \
+            -Pandroid.builtInKotlin=false \
             :app:assembleDebug \
+            --no-configuration-cache \
             --stacktrace
 
-      - name: Rename APK with FT Sim version
+      - name: Rename APK
         shell: bash
         run: |
           APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
@@ -190,7 +236,7 @@ jobs:
             "$APP_GRADLE" | head -n 1)
 
           if [ -z "$VERSION" ]; then
-            echo "Unable to read versionName"
+            echo "::error::Cannot read versionName"
             exit 1
           fi
 
@@ -198,7 +244,7 @@ jobs:
             -maxdepth 1 -name "*.apk" -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "APK not found"
+            echo "::error::APK not found"
             exit 1
           fi
 
