@@ -1,53 +1,23 @@
-
 name: FT Sim - Android Build
 
 on:
   push:
-    branches: [ "main", "master" ]
-  pull_request:
-    branches: [ "main", "master" ]
-  workflow_dispatch:
+    branches:
+      - main
+    paths:
+      - "FT-Sim-0.1.1.zip"
+      - ".github/workflows/android.yml"
 
-permissions:
-  contents: read
-  actions: write
+  workflow_dispatch:
 
 jobs:
   build:
-    name: Build latest FT Sim version
-    runs-on: ubuntu-24.04
+    name: Build FT Sim
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Select latest FT Sim ZIP
-        id: source
-        shell: bash
-        run: |
-          python3 <<'PY'
-          import glob, os, re, sys
-
-          archives = glob.glob("FT-Sim-*.zip")
-          candidates = []
-          for archive in archives:
-              match = re.fullmatch(r"FT-Sim-(\d+(?:\.\d+){1,3})\.zip", os.path.basename(archive), re.I)
-              if match:
-                  version_text = match.group(1)
-                  version = tuple(int(part) for part in version_text.split("."))
-                  candidates.append((version, archive, version_text))
-
-          if not candidates:
-              print("::error::No FT-Sim-x.y.z.zip archive found at repository root.")
-              sys.exit(1)
-
-          candidates.sort(key=lambda item: item[0])
-          _, archive, version = candidates[-1]
-          print(f"Selected {archive}, version {version}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"zip={archive}\n")
-              output.write(f"version={version}\n")
-          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -55,113 +25,40 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android API 37
-        shell: bash
-        run: |
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-37" "build-tools;36.0.0"
-          test -d "$ANDROID_HOME/platforms/android-37"
-
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "8.9"
 
-      - name: Extract selected FT Sim version
+      - name: Extract FT Sim source
+        run: |
+          mkdir -p source
+          unzip -q FT-Sim-0.1.0.zip -d source
+
+      - name: Locate Android project
         id: project
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/ft-sim-source"
-          unzip -q "${{ steps.source.outputs.zip }}" -d "$RUNNER_TEMP/ft-sim-source"
+          SETTINGS_FILE=$(find source -type f \( \
+            -name "settings.gradle" -o \
+            -name "settings.gradle.kts" \
+          \) -print -quit)
 
-          SETTINGS="$(find "$RUNNER_TEMP/ft-sim-source" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.gradle/*' -print -quit)"
-          if [ -z "$SETTINGS" ]; then
-            echo "::error::No Gradle settings file found in the selected ZIP."
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "Android Gradle project not found"
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$SETTINGS")"
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::Android app module not found in selected ZIP."
-            exit 1
-          fi
-
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-      - name: Verify project version matches ZIP
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.project.outputs.dir }}
-          ZIP_VERSION: ${{ steps.source.outputs.version }}
-        run: |
-          python3 <<'PY'
-          import os, pathlib, re, sys
-          project = pathlib.Path(os.environ["PROJECT_DIR"])
-          gradle_file = project / "app/build.gradle.kts"
-          if not gradle_file.exists():
-              gradle_file = project / "app/build.gradle"
-          content = gradle_file.read_text()
-          match = re.search(r'versionName\s*=\s*["\']([^"\']+)["\']', content)
-          if not match:
-              print(f"::error::Cannot read versionName from {gradle_file}")
-              sys.exit(1)
-          app_version = match.group(1)
-          zip_version = os.environ["ZIP_VERSION"]
-          if app_version != zip_version:
-              print(f"::error::ZIP version {zip_version} does not match app versionName {app_version}")
-              sys.exit(1)
-          print(f"Verified version {app_version}")
-          PY
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Build debug APK
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.project.outputs.dir }}
-        run: |
-          cd "$PROJECT_DIR"
-          gradle --no-daemon clean :app:assembleDebug
+        run: gradle -p "$PROJECT_DIR" assembleDebug
 
-      - name: Prepare versioned APK
-        id: apk
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.project.outputs.dir }}
-          VERSION: ${{ steps.source.outputs.version }}
-        run: |
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK not found: $APK"
-            find "$PROJECT_DIR/app/build/outputs" -type f -name '*.apk' -print || true
-            exit 1
-          fi
-          mkdir -p "$PROJECT_DIR/dist"
-          cp "$APK" "$PROJECT_DIR/dist/FT-Sim-${VERSION}.apk"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Upload current FT Sim APK
+      - name: Upload FT Sim APK
         uses: actions/upload-artifact@v4
         with:
-          name: FT-Sim-${{ steps.apk.outputs.version }}
-          path: ${{ steps.project.outputs.dir }}/dist/FT-Sim-*.apk
+          name: FT-Sim-debug
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
-
-      - name: Delete previous FT Sim build artifacts
-        if: success() && github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CURRENT_ARTIFACT: FT-Sim-${{ steps.apk.outputs.version }}
-        shell: bash
-        run: |
-          echo "Keeping artifact: $CURRENT_ARTIFACT"
-          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" --paginate \
-            --jq '.artifacts[] | select(.expired == false) | select(.name | startswith("FT-Sim-")) | [.id, .name] | @tsv' \
-            | while IFS=$'\t' read -r artifact_id artifact_name; do
-                if [ "$artifact_name" != "$CURRENT_ARTIFACT" ]; then
-                  echo "Deleting previous artifact: $artifact_name (ID $artifact_id)"
-                  gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
-                fi
-              done
