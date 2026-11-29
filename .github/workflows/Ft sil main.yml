@@ -183,18 +183,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          cd "$PROJECT_DIR"
+          cd "$PROJECT_DIR/native"
+
+          echo "Cargo project:"
+          pwd
+          ls -la
+          test -f Cargo.toml
 
           cargo ndk \
             -t arm64-v8a \
-            -o app/src/main/jniLibs \
-            build --release \
-            --manifest-path native/Cargo.toml
+            -o "$PROJECT_DIR/app/src/main/jniLibs" \
+            build --release
 
-          NATIVE_LIB="app/src/main/jniLibs/arm64-v8a/libftsim_native.so"
+          NATIVE_LIB="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libftsim_native.so"
 
           if [ ! -s "$NATIVE_LIB" ]; then
             echo "::error::libftsim_native.so was not generated"
+            find "$PROJECT_DIR/app/src/main/jniLibs" -type f || true
             exit 1
           fi
 
