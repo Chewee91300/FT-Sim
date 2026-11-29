@@ -1,3 +1,4 @@
+
 name: FT Sim - Android Build
 
 on:
@@ -71,23 +72,16 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
       - name: Install Android SDK and NDK
         run: |
-          sdkmanager "platforms;android-37.0" \
+          sdkmanager "platforms;android-36" \
                      "build-tools;36.0.0" \
                      "ndk;27.2.12479018"
-
-          test -d "$ANDROID_HOME/platforms/android-37.0"
-
-          ln -sfn android-37.0 "$ANDROID_HOME/platforms/android-37"
-
-          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -101,20 +95,18 @@ jobs:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
-          cd "$PROJECT_DIR/native"
+          cd "$PROJECT_DIR"
 
           export CARGO_TARGET_DIR="$PROJECT_DIR/target"
 
-          test -f Cargo.toml
+          cargo ndk -t arm64-v8a build --release --manifest-path native/Cargo.toml
 
-          cargo ndk -t arm64-v8a build --release
-
-          mkdir -p "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
 
           test -f "$CARGO_TARGET_DIR/aarch64-linux-android/release/libftsim_native.so"
 
           cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libftsim_native.so" \
-            "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/"
+            app/src/main/jniLibs/arm64-v8a/
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -140,15 +132,15 @@ jobs:
           unzip -l "dist/FT-Sim-$VERSION.apk" \
             | grep "lib/arm64-v8a/libftsim_native.so"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: FT-Sim-${{ steps.project.outputs.version }}
           path: ${{ steps.project.outputs.dir }}/dist/FT-Sim-*.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Keep only the two latest FT Sim versions
-        if: github.event_name != 'pull_request'
+      - name: Delete old FT Sim artifacts (keep latest 2)
         uses: actions/github-script@v7
         with:
           script: |
@@ -161,59 +153,56 @@ jobs:
               }
             );
 
-            const versions = new Map();
-
-            for (const artifact of artifacts) {
-              if (artifact.expired) continue;
-
-              const match = artifact.name.match(
-                /^FT-Sim-(\d+(?:\.\d+){1,3})$/
-              );
-
-              if (!match) continue;
-
-              const version = match[1];
-              const parts = version.split(".").map(Number);
-
-              versions.set(version, parts);
+            function parseVersion(name) {
+              const match = name.match(/^FT-Sim-(\d+(?:\.\d+){1,3})$/);
+              if (!match) return null;
+              return match[1].split(".").map(Number);
             }
 
-            const latestVersions = [...versions.entries()]
+            function compareVersions(a, b) {
+              const length = Math.max(a.length, b.length);
+
+              for (let i = 0; i < length; i++) {
+                const av = a[i] ?? 0;
+                const bv = b[i] ?? 0;
+
+                if (av !== bv) return bv - av;
+              }
+
+              return 0;
+            }
+
+            const ftArtifacts = artifacts
+              .filter(a => !a.expired && parseVersion(a.name) !== null)
               .sort((a, b) => {
-                const av = a[1];
-                const bv = b[1];
-                const length = Math.max(av.length, bv.length);
+                const versionCompare = compareVersions(
+                  parseVersion(a.name),
+                  parseVersion(b.name)
+                );
 
-                for (let i = 0; i < length; i++) {
-                  const diff = (bv[i] || 0) - (av[i] || 0);
-                  if (diff !== 0) return diff;
-                }
+                if (versionCompare !== 0) return versionCompare;
 
-                return 0;
-              })
-              .slice(0, 2)
-              .map(entry => entry[0]);
+                return new Date(b.created_at) - new Date(a.created_at);
+              });
+
+            const keep = ftArtifacts.slice(0, 2);
+            const remove = ftArtifacts.slice(2);
 
             core.info(
-              `Versions retained: ${latestVersions.join(", ")}`
+              "Versions conservées : " +
+              keep.map(a => a.name).join(", ")
             );
 
-            for (const artifact of artifacts) {
-              if (artifact.expired) continue;
+            for (const artifact of remove) {
+              core.info("Suppression de " + artifact.name);
 
-              const match = artifact.name.match(
-                /^FT-Sim-(\d+(?:\.\d+){1,3})$/
-              );
-
-              if (!match) continue;
-
-              if (!latestVersions.includes(match[1])) {
-                core.info(`Deleting ${artifact.name} (ID ${artifact.id})`);
-
-                await github.rest.actions.deleteArtifact({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  artifact_id: artifact.id
-                });
-              }
+              await github.rest.actions.deleteArtifact({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                artifact_id: artifact.id
+              });
             }
+
+            core.info(
+              `${remove.length} ancien(s) artefact(s) supprimé(s).`
+            );
