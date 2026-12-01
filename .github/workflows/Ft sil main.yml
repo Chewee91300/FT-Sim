@@ -1,49 +1,223 @@
-- name: Delete old FT Sim artifacts (keep latest 2 versions)
-  if: always()
-  uses: actions/github-script@v7
-  with:
-    script: |
-      const artifacts = await github.paginate(
-        github.rest.actions.listArtifactsForRepo,
-        {
-          owner: context.repo.owner,
-          repo: context.repo.repo,
-          per_page: 100
-        }
-      );
+name: FT Sim - Android Build
 
-      function parseVersion(name) {
-        const match = name.match(/^FT-Sim-(\d+(?:\.\d+){1,3})$/);
-        return match ? match[1].split(".").map(Number) : null;
-      }
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
 
-      function compareVersions(a, b) {
-        const length = Math.max(a.length, b.length);
-        for (let i = 0; i < length; i++) {
-          const av = a[i] ?? 0;
-          const bv = b[i] ?? 0;
-          if (av !== bv) return bv - av;
-        }
-        return 0;
-      }
+permissions:
+  contents: read
+  actions: write
 
-      const ftArtifacts = artifacts.filter(a => parseVersion(a.name) !== null);
+jobs:
+  build:
+    runs-on: ubuntu-24.04
 
-      const versions = [...new Set(ftArtifacts.map(a => a.name))]
-        .sort((a, b) => compareVersions(parseVersion(a), parseVersion(b)));
+    steps:
+      - uses: actions/checkout@v4
 
-      const keepVersions = versions.slice(0, 2);
-      const remove = ftArtifacts.filter(a => !keepVersions.includes(a.name));
+      - name: Extract latest source archive
+        id: project
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import glob, os, re, sys, zipfile
 
-      core.info("Versions conservées : " + keepVersions.join(", "));
+          items = []
+          for f in glob.glob("FT-Sim-*.zip"):
+              m = re.fullmatch(
+                  r"FT-Sim-(\d+(?:\.\d+){1,3})\.zip",
+                  os.path.basename(f)
+              )
+              if m:
+                  items.append((
+                      tuple(map(int, m.group(1).split("."))),
+                      f,
+                      m.group(1)
+                  ))
 
-      for (const artifact of remove) {
-        core.info("Suppression de " + artifact.name + " (ID : " + artifact.id + ")");
-        await github.rest.actions.deleteArtifact({
-          owner: context.repo.owner,
-          repo: context.repo.repo,
-          artifact_id: artifact.id
-        });
-      }
+          if not items:
+              sys.exit("No FT-Sim-x.y.z.zip archive at repository root")
 
-      core.info(`${remove.length} ancien(s) artefact(s) supprimé(s).`);
+          _, archive, version = max(items)
+          dest = os.path.join(os.environ["RUNNER_TEMP"], "ftsim-src")
+          os.makedirs(dest, exist_ok=True)
+
+          with zipfile.ZipFile(archive) as z:
+              z.extractall(dest)
+
+          found = []
+          for base, dirs, files in os.walk(dest):
+              if (
+                  "settings.gradle.kts" in files
+                  and os.path.isfile(os.path.join(base, "native", "Cargo.toml"))
+              ):
+                  found.append(base)
+
+          if not found:
+              sys.exit("Project with settings.gradle.kts and native/Cargo.toml not found")
+
+          project = found[0]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"dir={project}\n")
+              o.write(f"version={version}\n")
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager "platforms;android-37.0" \
+                     "build-tools;36.0.0" \
+                     "ndk;27.2.12479018"
+
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+
+          ln -sfn android-37.0 "$ANDROID_HOME/platforms/android-37"
+
+          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build native SimConnect library
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          cd "$PROJECT_DIR/native"
+
+          export CARGO_TARGET_DIR="$PROJECT_DIR/target"
+
+          test -f Cargo.toml
+
+          cargo ndk -t arm64-v8a build --release
+
+          mkdir -p "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+
+          test -f "$CARGO_TARGET_DIR/aarch64-linux-android/release/libftsim_native.so"
+
+          cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libftsim_native.so" \
+            "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Verify version and build APK
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+          VERSION: ${{ steps.project.outputs.version }}
+        run: |
+          cd "$PROJECT_DIR"
+
+          grep -F "versionName = \"$VERSION\"" app/build.gradle.kts
+
+          gradle --no-daemon clean :app:assembleDebug
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+
+          mkdir -p dist
+          cp "$APK" "dist/FT-Sim-$VERSION.apk"
+
+          unzip -l "dist/FT-Sim-$VERSION.apk" \
+            | grep "lib/arm64-v8a/libftsim_native.so"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FT-Sim-${{ steps.project.outputs.version }}
+          path: ${{ steps.project.outputs.dir }}/dist/FT-Sim-*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Delete old FT Sim artifacts (keep latest 2 versions)
+        if: github.event_name != 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const artifacts = await github.paginate(
+              github.rest.actions.listArtifactsForRepo,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                per_page: 100
+              }
+            );
+
+            function parseVersion(name) {
+              const match = name.match(/^FT-Sim-(\d+(?:\.\d+){1,3})$/);
+              if (!match) return null;
+              return match[1].split(".").map(Number);
+            }
+
+            function compareVersions(a, b) {
+              const length = Math.max(a.length, b.length);
+
+              for (let i = 0; i < length; i++) {
+                const av = a[i] ?? 0;
+                const bv = b[i] ?? 0;
+
+                if (av !== bv) return bv - av;
+              }
+
+              return 0;
+            }
+
+            const ftArtifacts = artifacts.filter(
+              a => !a.expired && parseVersion(a.name) !== null
+            );
+
+            const versions = [...new Set(
+              ftArtifacts.map(a => a.name)
+            )].sort((a, b) =>
+              compareVersions(parseVersion(a), parseVersion(b))
+            );
+
+            const keepVersions = versions.slice(0, 2);
+
+            const remove = ftArtifacts.filter(
+              a => !keepVersions.includes(a.name)
+            );
+
+            core.info(
+              "Versions conservées : " + keepVersions.join(", ")
+            );
+
+            core.info(
+              "Nombre d'artefacts à supprimer : " + remove.length
+            );
+
+            for (const artifact of remove) {
+              core.info(
+                "Suppression de " + artifact.name +
+                " (ID : " + artifact.id + ")"
+              );
+
+              await github.rest.actions.deleteArtifact({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                artifact_id: artifact.id
+              });
+            }
+
+            core.info(
+              `${remove.length} ancien(s) artefact(s) supprimé(s).`
+            );
